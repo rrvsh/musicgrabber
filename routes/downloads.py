@@ -7,12 +7,13 @@ Queueing a single download from a search result.
 import json
 import re
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 
-from core.constants import MUSIC_DIR
+from core.constants import MUSIC_DIR, TIMEOUT_YTDLP_INFO
 from core.db import db_conn, upsert_album_track_lock
-from core.models import DownloadRequest
+from core.models import DownloadRequest, DownloadUrlRequest
 from core.paths import inside
 from core.settings import get_albums_dir, get_setting
 from core.utils import hash_track, sanitize_filename, spawn_daemon_thread
@@ -28,6 +29,9 @@ from metadata.musicbrainz import MusicBrainzUnavailable
 from routes.albums import _ensure_album_repair_idle
 from routes.common import _enforce_peon_format, _job_source_url
 from routes.search import _validated_search_token
+from toolkit.ytdlp import (
+    _ytdlp_base_args, canonical_youtube_video_url, run_ytdlp_with_retries, youtube_watch_url,
+)
 import sources
 
 
@@ -286,3 +290,78 @@ def download(body: DownloadRequest, http_request: Request):
         )
 
     return {"job_id": job_id, "status": "queued"}
+
+
+@router.post("/api/download/url")
+def download_url(body: DownloadUrlRequest, http_request: Request):
+    """Queue one exact public track, never a search for another recording."""
+    invalid = HTTPException(400, "Expected a single YouTube video or SoundCloud track URL")
+    url = body.url.strip()
+    if re.search(r"[\s\x00-\x1f\x7f\\]", url):
+        raise invalid
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise invalid from None
+    if parts.scheme not in ("http", "https") or parts.netloc.lower() != parts.hostname:
+        raise invalid
+
+    # Rebuild the target before probing. Never forward tracking parameters,
+    # credentials, playlist context or a caller-supplied provider override.
+    if parts.hostname in {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"}:
+        match = re.fullmatch(r"/([\w-]+)/([\w-]+)/?", parts.path, re.ASCII)
+        if not match or match[2] in {"sets", "likes", "tracks", "reposts", "albums"}:
+            raise invalid
+        source = "soundcloud"
+        target = f"https://soundcloud.com/{match[1]}/{match[2]}"
+    else:
+        source = "youtube"
+        if len(parse_qs(parts.query, keep_blank_values=True).get("v", [])) > 1:
+            raise invalid
+        target = canonical_youtube_video_url(url)
+        if not target and parts.hostname in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
+            clip = re.fullmatch(r"/(?:shorts|live)/([a-zA-Z0-9_-]{11})/?", parts.path)
+            if clip:
+                target = youtube_watch_url(clip[1])
+        if not target:
+            raise invalid
+
+    user_id = http_request.state.user_id
+    provider = sources.get(source)
+    if not provider or not provider.enabled(user_id=user_id):
+        raise HTTPException(403, "Source is disabled")
+    args = _ytdlp_base_args(user_id) if source == "youtube" else []
+    result, timed_out = run_ytdlp_with_retries(
+        ["yt-dlp", "--ignore-config", *args, "--use-extractors", source,
+         "--no-playlist", "--skip-download",
+         "--dump-single-json", "--no-warnings", "--", target],
+        TIMEOUT_YTDLP_INFO, max_retries=0, allow_cookie_fallback=False,
+        operation=f"{source} direct track lookup",
+    )
+    if timed_out:
+        raise HTTPException(504, "Track lookup timed out")
+    unavailable = HTTPException(502, "Could not confirm the requested track")
+    if result is None or result.returncode:
+        raise unavailable
+    try:
+        info = json.loads(result.stdout)
+    except ValueError:
+        raise unavailable from None
+    if not isinstance(info, dict) or info.get("_type", "video") != "video" or "entries" in info:
+        raise unavailable
+    video_id = str(info.get("id") or "")
+    title = info.get("title")
+    if not isinstance(title, str) or not title.strip() or info.get("extractor") != source:
+        raise unavailable
+    if source == "youtube":
+        if target != youtube_watch_url(video_id):
+            raise unavailable
+    elif not video_id.isascii() or not video_id.isdigit() or info.get("webpage_url") != target:
+        raise unavailable
+
+    # The manual queue applies account format policy and disables automatic fallback.
+    artist = info.get("artist") or info.get("uploader") or info.get("channel")
+    return download(DownloadRequest(
+        video_id=video_id, title=title.strip(), artist=artist if isinstance(artist, str) else None,
+        source=source, source_url=target, convert_audio=body.convert_audio,
+    ), http_request)

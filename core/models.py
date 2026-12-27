@@ -106,6 +106,11 @@ class AlbumTrackRepairRequest(AlbumTrackSelection):
     trash_existing: bool = False
 
 
+class DownloadUrlRequest(BaseModel, extra="forbid"):
+    url: str = Field(min_length=1, max_length=2048)
+    convert_audio: bool = _convert_audio_field()
+
+
 class DownloadRequest(BaseModel):
     video_id: str
     title: str
