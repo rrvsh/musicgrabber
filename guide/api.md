@@ -128,6 +128,32 @@ A list with every track dismissed stays empty for the rest of its week unless it
 
 ## Downloads
 
+### Queue an exact URL
+
+`POST /api/download/url` takes one video or public track you have permission to download.
+Use the same authentication as `POST /api/download`. Example bodies:
+
+```json
+{"url":"https://youtu.be/abcdefghijk"}
+```
+
+```json
+{"url":"https://soundcloud.com/example-artist/example-track","convert_audio":false}
+```
+
+YouTube watch, Music, Shorts, live and youtu.be links select one video even if
+the link includes a playlist. Use a full SoundCloud track permalink, not a
+share redirect, profile or set. Tracking parameters are removed. The optional
+`convert_audio` flag follows the usual account rules.
+
+The server checks metadata before returning `{"job_id":"...", "status":"queued"}`.
+This is not a completion receipt. Follow the job in the normal queue. There is
+no search or automatic substitution. Invalid links (400), disabled sources
+(403), invalid bodies (422), unconfirmed tracks (502) and timeouts (504) do
+not enqueue a job.
+
+### Download operations
+
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `POST` | `/api/download` | Queue download (`{"video_id": "...", "title": "...", "source": "youtube/soundcloud/zvu4no/jiosaavn/monochrome/zarz/amazon/soulseek", "download_type": "single/playlist"}`). For Zarz and Amazon Music, pass the search result's `source_url` unchanged. The Tracks UI also returns its valid `search_token` and numeric `selected_duration_secs`; together they enable manual-result completeness checking. Pass the result's `album` as `selected_album` to scope duplicate checks to that album. For an album replacement, include the `album_repair` selection returned by `/api/albums/repair-track`; the server validates and preserves its destination and metadata |
